@@ -33,30 +33,59 @@ impl Worker {
             .await
             .map_err(|e| exec_datafusion_err!("Worker::execute_task timed-out while waiting for the plan to be set by the coordinator. ({e})"))?
             .map_err(DataFusionError::Shared)?;
-        task_data.task_data_metrics.mark_execution_started_once();
-
         let plan = task_data.plan(request.producer_head)?;
         let outcome_tracker = task_data.outcome_tracker;
         let task_ctx = task_data.task_ctx;
+        let query_seq = task_data.query_seq;
         let partition_count = plan.properties().partitioning.partition_count();
-        let plan_name = plan.name();
 
         // Execute all the requested partitions at once, and collect all the streams so that they
         // can be merged into a single one at the end of this function.
-        let n_streams = request.target_partition_end - request.target_partition_start;
+        let start = request.target_partition_start;
+        let end = request.target_partition_end;
+        if start > end || end > partition_count {
+            return exec_err!(
+                "Invalid partition range {start}..{end}, partition_count={partition_count}"
+            );
+        }
+        if start == end {
+            return Ok((Vec::new(), task_ctx));
+        }
+        let n_streams = end - start;
+        let mut reservation = match &self.admission {
+            Some(controller) => Some(
+                controller
+                    .acquire(
+                        request.task_key,
+                        query_seq,
+                        Arc::clone(&outcome_tracker),
+                        partition_count,
+                        n_streams,
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        task_data.task_data_metrics.mark_execution_started_once();
         let mut streams = Vec::with_capacity(n_streams);
-        for partition in request.target_partition_start..request.target_partition_end {
-            if partition >= partition_count {
-                return exec_err!(
-                    "partition {partition} not available. The head plan {plan_name} of the stage just has {partition_count} partitions"
-                );
+        for partition in start..end {
+            if reservation.is_some() && outcome_tracker.is_closed() {
+                return exec_err!("worker task {:?} closed during setup", request.task_key);
             }
 
             // Catch panics inside the tracker so that they are recorded as the task's failure,
             // and so that a panic fails the query with an error whichever caller polls the stream.
-            let stream = outcome_tracker.track(catch_panic_stream(
-                plan.execute(partition, Arc::clone(&task_ctx))?,
-            ));
+            let stream = plan
+                .execute(partition, Arc::clone(&task_ctx))
+                .map_err(|err| outcome_tracker.record_error(err))?;
+            let guard = match &mut reservation {
+                Some(reservation) => Some(reservation.take_stream().ok_or_else(|| {
+                    outcome_tracker
+                        .record_error(exec_datafusion_err!("stream reservation exhausted"))
+                })?),
+                None => None,
+            };
+            let stream = outcome_tracker.track(partition, catch_panic_stream(stream), guard);
             let stream_schema = plan.schema();
 
             streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);
